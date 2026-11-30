@@ -1,0 +1,4 @@
+# App
+PySide6==6.10.0
+# Build tool (same release as the bootloader inside the original ClockApp.exe)
+pyinstaller==6.17.0
