@@ -1,0 +1,57 @@
+name: Build ClockApp.exe
+
+on:
+  push:               # every push; pushing a tag like v1.0.0 also creates a GitHub Release
+  workflow_dispatch:  # lets you press "Run workflow" in the Actions tab
+
+jobs:
+  build:
+    runs-on: windows-latest
+    permissions:
+      contents: write   # only needed to attach the exe to a Release (v* tags)
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Build ClockApp.exe
+        run: >-
+          pyinstaller --noconfirm --clean --onefile --windowed
+          --name ClockApp
+          --icon clock.ico
+          --add-data "clock.ico;."
+          clock.py
+
+      - name: Upload exe
+        uses: actions/upload-artifact@v4
+        with:
+          name: ClockApp-windows
+          path: dist/ClockApp.exe
+          if-no-files-found: error
+
+      - name: Smoke test (informational)
+        continue-on-error: true
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: |
+          $p = Start-Process -FilePath .\dist\ClockApp.exe -PassThru
+          Start-Sleep -Seconds 10
+          $alive = -not $p.HasExited
+          Get-Process ClockApp -ErrorAction SilentlyContinue | Stop-Process -Force
+          if (-not $alive) { throw "ClockApp.exe exited early (code $($p.ExitCode))" }
+          Write-Host "ClockApp.exe started and kept running for 10 seconds."
+
+      - name: Attach exe to the GitHub Release (v* tags only)
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh release create "$GITHUB_REF_NAME" dist/ClockApp.exe --title "$GITHUB_REF_NAME" --generate-notes
