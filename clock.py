@@ -41,10 +41,59 @@ from PySide6.QtWidgets import (
     QFontComboBox,
     QStyle,
 )
-from PySide6.QtCore import Qt, QTimer, QTime, Signal, QSize, QPoint
-from PySide6.QtGui import QFont, QColor, QIcon, QPalette, QAction, QFontDatabase, QPainter, QPen
+from PySide6.QtCore import Qt, QTimer, QTime, Signal, QSize, QPoint, QRect
+from PySide6.QtGui import (
+    QFont,
+    QFontMetrics,
+    QColor,
+    QIcon,
+    QPalette,
+    QAction,
+    QFontDatabase,
+    QPainter,
+    QPen,
+)
 import winsound
 import threading
+
+
+def fit_font_to_box(
+    text,
+    font_family,
+    max_width,
+    max_height,
+    min_size=10,
+    max_size=160,
+    weight=QFont.Normal,
+    word_wrap=False,
+):
+    """Find the largest point size whose rendered bounding box fits within (max_width, max_height)."""
+    if not text:
+        text = '00:00'
+    max_width = max(1, int(max_width))
+    max_height = max(1, int(max_height))
+    min_size = max(1, int(min_size))
+    max_size = max(min_size, int(max_size))
+
+    flags = Qt.TextWordWrap | Qt.AlignCenter if word_wrap else Qt.AlignSingleLine | Qt.AlignCenter
+    wrap_width = max_width if word_wrap else 10_000_000
+
+    low = min_size
+    high = max_size
+    best = min_size
+
+    while low <= high:
+        mid = (low + high) // 2
+        font = QFont(font_family, mid, weight)
+        metrics = QFontMetrics(font)
+        rect = metrics.boundingRect(QRect(0, 0, wrap_width, 10_000_000), flags, text)
+        if rect.width() <= max_width and rect.height() <= max_height:
+            best = mid
+            low = mid + 1
+        else:
+            high = mid - 1
+
+    return QFont(font_family, best, weight)
 
 
 def apply_win11_window_style(widget, use_mica=False):
@@ -572,46 +621,48 @@ class ClockWidget(QWidget):
             self.setAttribute(Qt.WA_TransparentForMouseEvents, True)
         else:
             self.setAttribute(Qt.WA_TransparentForMouseEvents, False)
-        current_size = self.size()
-        if self.isVisible():
-            self.hide()
-            self.show()
         if self.layout():
             self.layout().invalidate()
-        self.resize(current_size)
         self.update()
         self.adjust_font_size()
 
     def adjust_font_size(self):
-        """위젯 크기에 맞춰 폰트 크기 자동 조절"""
+        """Scale date and time fonts proportionally to the current box size."""
         cfg = self.config.config['clock']
         font_family = cfg['font_family']
-        available_width = self.width() - 12
-        available_height = self.height() - 22
+        grip_height = self.size_grip.height() if self.size_grip.isVisible() else 0
+        available_width = self.width() - 16
+        available_height = self.height() - grip_height - 12
         if available_width <= 0 or available_height <= 0:
             return
-        date_height = available_height * 0.35
-        time_height = available_height * 0.65
-        min_size = 12
-        max_size = 100
-        best_date_size = min_size
-        for font_size in range(max_size, min_size - 1, -1):
-            test_font = QFont(font_family, font_size)
-            self.date_label.setFont(test_font)
-            size_hint = self.date_label.sizeHint()
-            if size_hint.width() <= available_width and size_hint.height() <= date_height:
-                best_date_size = font_size
-                break
-        best_time_size = min_size
-        for font_size in range(max_size * 2, min_size - 1, -2):
-            test_font = QFont(font_family, font_size, QFont.DemiBold)
-            self.time_label.setFont(test_font)
-            size_hint = self.time_label.sizeHint()
-            if size_hint.width() <= available_width and size_hint.height() <= time_height:
-                best_time_size = font_size
-                break
-        self.date_label.setFont(QFont(font_family, best_date_size))
-        self.time_label.setFont(QFont(font_family, best_time_size, QFont.DemiBold))
+
+        date_height = max(8, available_height * 0.34)
+        time_height = max(12, available_height * 0.66)
+
+        date_font = fit_font_to_box(
+            self.date_label.text() or 'December 01, 2026',
+            font_family,
+            available_width,
+            date_height,
+            min_size=8,
+            max_size=120,
+            weight=QFont.Normal,
+            word_wrap=False,
+        )
+        time_font = fit_font_to_box(
+            self.time_label.text() or '12:00 PM',
+            font_family,
+            available_width,
+            time_height,
+            min_size=10,
+            max_size=240,
+            weight=QFont.DemiBold,
+            word_wrap=False,
+        )
+
+        cfg['font_size'] = time_font.pointSize()
+        self.date_label.setFont(date_font)
+        self.time_label.setFont(time_font)
 
     def update_time(self):
         now = datetime.now()
@@ -621,8 +672,13 @@ class ClockWidget(QWidget):
             time_str = now.strftime('%I:%M %p')
         else:
             time_str = now.strftime('%H:%M')
+        text_changed = (
+            self.date_label.text() != date_str or self.time_label.text() != time_str
+        )
         self.date_label.setText(date_str)
         self.time_label.setText(time_str)
+        if text_changed:
+            self.adjust_font_size()
 
     def restore_position(self):
         pos = self.config.config['clock']['position']
@@ -631,6 +687,7 @@ class ClockWidget(QWidget):
     def restore_size(self):
         size = self.config.config['clock'].get('size', [260, 125])
         self.resize(size[0], size[1])
+        self.adjust_font_size()
 
     def mousePressEvent(self, event):
         if event.button() == Qt.LeftButton:
@@ -681,6 +738,7 @@ class TimerWidget(QWidget):
         self.opacity_value = preset.get('opacity', 0.9)
 
         timer_style = self.config.config['timer_style']
+        self.font_family = preset.get('font_family', timer_style.get('font_family', 'Segoe UI Variable'))
         self.sound_enabled = preset.get('sound_enabled', timer_style.get('sound_enabled', True))
         self.show_completion_message = preset.get(
             'show_completion_message', timer_style.get('show_completion_message', True)
@@ -751,8 +809,9 @@ class TimerWidget(QWidget):
             self.move(200, 200)
         if 'size' in self.preset:
             self.resize(self.preset['size'][0], self.preset['size'][1])
-            return
-        self.resize(320, 165)
+        else:
+            self.resize(320, 165)
+        self.adjust_font_size()
 
     def apply_style(self):
         opacity = int(self.opacity_value * 255)
@@ -820,6 +879,33 @@ class TimerWidget(QWidget):
                 border-radius: 8px;
             }}
         """)
+        self.adjust_font_size()
+
+    def adjust_font_size(self):
+        """Scale countdown font proportionally to remaining space above controls."""
+        grip_height = self.size_grip.height() if self.size_grip.isVisible() else 0
+        controls_height = (
+            self.start_btn.sizeHint().height()
+            + self.opacity_slider.sizeHint().height()
+            + 44
+        )
+        available_width = self.width() - 36
+        available_height = self.height() - grip_height - controls_height
+        if available_width <= 0 or available_height <= 0:
+            return
+
+        sample_text = '88:88:88' if self.preset.get('duration', 0) >= 3600 else '88:88'
+        font = fit_font_to_box(
+            sample_text,
+            self.font_family,
+            available_width,
+            available_height,
+            min_size=14,
+            max_size=220,
+            weight=QFont.Bold,
+            word_wrap=False,
+        )
+        self.time_label.setFont(font)
 
     def format_time(self, seconds):
         hours = seconds // 3600
@@ -955,11 +1041,7 @@ class TimerWidget(QWidget):
         super().resizeEvent(event)
         size = self.size()
         self.preset['size'] = [size.width(), size.height()]
-
-        available_height = size.height() - 80
-        auto_font_size = max(20, min(100, int(available_height * 0.5)))
-
-        self.time_label.setFont(QFont('Segoe UI Variable', auto_font_size, QFont.Bold))
+        QTimer.singleShot(0, self.adjust_font_size)
 
 
 class AlarmWidget(QWidget):
@@ -1040,27 +1122,28 @@ class AlarmWidget(QWidget):
                 padding: 0px;
             }}
         """)
+        self.adjust_font_size()
 
     def adjust_font_size(self):
-        """위젯 크기에 맞춰 폰트 크기 자동 조절 (최소 20px)"""
-        available_width = self.container.width() - 20
-        available_height = self.container.height() - 16
+        """Scale alarm message font proportionally to the current box size."""
+        grip_height = self.size_grip.height() if self.size_grip.isVisible() else 0
+        available_width = self.width() - 28
+        available_height = self.height() - grip_height - 20
         if available_width <= 0 or available_height <= 0:
             return
-        min_font_size = 20
-        max_font_size = 200
-        best_font_size = min_font_size
-        for font_size in range(max_font_size, min_font_size - 1, -2):
-            weight = QFont.Bold if self.font_bold else QFont.Normal
-            test_font = QFont(self.font_family, font_size, weight)
-            self.message_label.setFont(test_font)
-            size_hint = self.message_label.sizeHint()
-            if size_hint.width() <= available_width and size_hint.height() <= available_height:
-                best_font_size = font_size
-                break
+
         weight = QFont.Bold if self.font_bold else QFont.Normal
-        final_font = QFont(self.font_family, best_font_size, weight)
-        self.message_label.setFont(final_font)
+        font = fit_font_to_box(
+            self.preset.get('message', ''),
+            self.font_family,
+            available_width,
+            available_height,
+            min_size=12,
+            max_size=220,
+            weight=weight,
+            word_wrap=True,
+        )
+        self.message_label.setFont(font)
 
     def play_alarm(self):
         if not self.sound_enabled:
@@ -1128,7 +1211,7 @@ class AlarmWidget(QWidget):
         super().resizeEvent(event)
         size = self.size()
         self.preset['size'] = [size.width(), size.height()]
-        self.adjust_font_size()
+        QTimer.singleShot(0, self.adjust_font_size)
 
 
 class PresetSelectorDialog(QDialog):
