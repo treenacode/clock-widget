@@ -10,8 +10,11 @@ script when it is run from source).
 import sys
 import json
 import os
+import re
 import winreg
 import ctypes
+import logging
+import tempfile
 from datetime import datetime, timedelta
 from PySide6.QtWidgets import (
     QApplication,
@@ -40,6 +43,7 @@ from PySide6.QtWidgets import (
     QSizeGrip,
     QFontComboBox,
     QStyle,
+    QSizePolicy,
 )
 from PySide6.QtCore import Qt, QTimer, QTime, Signal, QSize, QPoint, QRect
 from PySide6.QtGui import (
@@ -55,45 +59,6 @@ from PySide6.QtGui import (
 )
 import winsound
 import threading
-
-
-def fit_font_to_box(
-    text,
-    font_family,
-    max_width,
-    max_height,
-    min_size=10,
-    max_size=160,
-    weight=QFont.Normal,
-    word_wrap=False,
-):
-    """Find the largest point size whose rendered bounding box fits within (max_width, max_height)."""
-    if not text:
-        text = '00:00'
-    max_width = max(1, int(max_width))
-    max_height = max(1, int(max_height))
-    min_size = max(1, int(min_size))
-    max_size = max(min_size, int(max_size))
-
-    flags = Qt.TextWordWrap | Qt.AlignCenter if word_wrap else Qt.AlignSingleLine | Qt.AlignCenter
-    wrap_width = max_width if word_wrap else 10_000_000
-
-    low = min_size
-    high = max_size
-    best = min_size
-
-    while low <= high:
-        mid = (low + high) // 2
-        font = QFont(font_family, mid, weight)
-        metrics = QFontMetrics(font)
-        rect = metrics.boundingRect(QRect(0, 0, wrap_width, 10_000_000), flags, text)
-        if rect.width() <= max_width and rect.height() <= max_height:
-            best = mid
-            low = mid + 1
-        else:
-            high = mid - 1
-
-    return QFont(font_family, best, weight)
 
 
 def apply_win11_window_style(widget, use_mica=False):
@@ -317,6 +282,137 @@ QMessageBox {
 """
 
 
+# ---------------------------------------------------------------------------------------
+# Auto-fit text: the largest font that fits a label's box in BOTH width and height
+# ---------------------------------------------------------------------------------------
+
+
+def _scratch_font(family, weight, px):
+    font = QFont(family)
+    font.setWeight(weight)
+    font.setPixelSize(px)
+    return font
+
+
+def fit_font_px(family, weight, samples, avail_w, avail_h, wrap=False, min_px=6, max_px=8192):
+    """Largest pixel size at which every sample text fits inside avail_w x avail_h.
+
+    Width and height are both checked, so the result is capped by whichever edge the text reaches
+    first: make a box taller without making it wider and the size stops growing once the text
+    touches the left/right edges, and the other way round. With wrap=True the text may break into
+    lines (word wrap), so a taller box lets the font grow by wrapping into more lines.
+
+    It measures with QFontMetrics on a scratch font instead of changing a real label's font and
+    asking sizeHint() for every candidate size: no widget is touched, so nothing re-lays-out, and
+    sizeHint() of a word-wrapped label is only a guess at a pleasant shape anyway - it does not
+    answer "does this text fit in the width I actually have?".
+    """
+    flags = int(Qt.AlignLeft) | (int(Qt.TextWordWrap) if wrap else int(Qt.TextSingleLine))
+    unbounded = QRect(0, 0, avail_w, 1 << 20)
+
+    def fits(px):
+        fm = QFontMetrics(_scratch_font(family, weight, px))
+        if wrap:
+            for text in samples:
+                box = fm.boundingRect(unbounded, flags, text)
+                if box.width() > avail_w or box.height() > avail_h:
+                    return False
+            return True
+        return fm.height() <= avail_h and all(fm.horizontalAdvance(text) <= avail_w for text in samples)
+
+    # a line is at least about as tall as its font size, so no size above the box height can fit;
+    # max_px also keeps the search where Qt's font metrics are reliable (they break down far above
+    # anything a screen can show)
+    lo, hi = min_px, min(max_px, max(min_px, int(avail_h * 1.1)))
+    if not fits(lo):
+        return lo
+    while lo < hi:  # binary search for the largest size that still fits
+        mid = (lo + hi + 1) // 2
+        if fits(mid):
+            lo = mid
+        else:
+            hi = mid - 1
+    return lo
+
+
+def _samples_from_patterns(family, weight, patterns, keep=2):
+    """Turn patterns (0 = any digit) into real texts using the font's widest digit.
+
+    If there are more than `keep` candidates only the widest ones are kept (they decide the fit).
+    """
+    ruler = QFontMetrics(_scratch_font(family, weight, 64))
+    digit = max('0123456789', key=ruler.horizontalAdvance)
+    texts = [pattern.replace('0', digit) for pattern in patterns]
+    if len(texts) > keep:
+        texts = sorted(texts, key=ruler.horizontalAdvance, reverse=True)[:keep]
+    return texts
+
+
+class AutoFitLabel(QLabel):
+    """A QLabel whose font is always the largest one that fits inside the label's own box.
+
+    The label refits itself whenever the layout resizes it, using the size it was actually given
+    (so there is no stale-geometry problem), and its size policy is Ignored, so the text size never
+    feeds back into the layout or into the window's minimum size.
+    """
+
+    MIN_PX = 6  # smallest font tried; below this nothing is readable anyway
+    SLACK_PX = 2  # keeps glyph overhang (bold/italic) off the edge of the box
+
+    def __init__(self, text='', family=None, weight=QFont.Weight.Normal, parent=None):
+        super().__init__(text, parent)
+        self._family = family or QFont().family()
+        self._weight = weight
+        self._samples = None
+        self._fit_key = None
+        self._applied = None
+        self.setTextFormat(Qt.PlainText)
+        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Ignored)
+
+    def configure(self, family, weight, patterns=None):
+        """Set the font family/weight and the texts that must fit, then refit.
+
+        patterns: texts the label has to be able to show, with 0 standing for any digit (replaced by
+        the font's widest digit). A clock is fitted to '00:00' so its size doesn't change from one
+        minute to the next. None means: fit whatever text the label currently shows.
+        """
+        self._family = family
+        self._weight = weight
+        self._samples = _samples_from_patterns(family, weight, patterns) if patterns else None
+        self._fit_key = None
+        self.refit()
+
+    def setText(self, text):
+        super().setText(text)
+        if self._samples is None:
+            self.refit()
+
+    def refit(self):
+        box = self.contentsRect()
+        avail_w, avail_h = box.width() - self.SLACK_PX, box.height()
+        if avail_w <= 0 or avail_h <= 0:
+            return
+        samples = self._samples or [self.text()]
+        wrap = self.wordWrap()
+        key = (avail_w, avail_h, self._family, int(self._weight), tuple(samples), wrap)
+        if key == self._fit_key:
+            return
+        self._fit_key = key
+        px = fit_font_px(self._family, self._weight, samples, avail_w, avail_h, wrap, self.MIN_PX)
+        spec = (self._family, int(self._weight), px)
+        if spec != self._applied:
+            self._applied = spec
+            self.setFont(_scratch_font(self._family, self._weight, px))
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self.refit()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self.refit()
+
+
 class TriangleSizeGrip(QSizeGrip):
     """Custom size grip with subtle Fluent corner indicator"""
 
@@ -463,6 +559,149 @@ def get_app_dir():
     return os.path.dirname(os.path.abspath(__file__))
 
 
+# ---------------------------------------------------------------------------------------
+# Logging, taskbar detection and Windows auto-start (registry "Run" key)
+# ---------------------------------------------------------------------------------------
+
+LOG_FILENAME = 'clock_overlay.log'
+RUN_KEY_PATH = r'Software\Microsoft\Windows\CurrentVersion\Run'
+AUTOSTART_VALUE_NAME = 'ClockOverlayApp'
+AUTOSTART_ARG = '--autostart'
+
+log = logging.getLogger('clock_overlay')
+log.addHandler(logging.NullHandler())
+
+
+def setup_logging():
+    """Write a small log file next to the exe (or in %LOCALAPPDATA% if that folder is read-only).
+
+    A windowed build has no console, so without a log file a failure at login (silent exit,
+    missing tray icon) leaves no trace at all.
+    """
+    log.setLevel(logging.INFO)
+    fallback = os.path.join(os.environ.get('LOCALAPPDATA') or tempfile.gettempdir(), 'ClockOverlayApp')
+    for folder in (get_app_dir(), fallback):
+        path = os.path.join(folder, LOG_FILENAME)
+        try:
+            os.makedirs(folder, exist_ok=True)
+            try:
+                if os.path.getsize(path) > 200_000:
+                    os.remove(path)
+            except OSError:
+                pass
+            handler = logging.FileHandler(path, encoding='utf-8')
+        except OSError:
+            continue
+        handler.setFormatter(logging.Formatter('%(asctime)s %(levelname)s %(message)s'))
+        log.addHandler(handler)
+        log.info('---------------- start (log file: %s) ----------------', path)
+        return path
+    return None
+
+
+def _log_uncaught(exc_type, exc, tb):
+    if issubclass(exc_type, KeyboardInterrupt):
+        sys.__excepthook__(exc_type, exc, tb)
+        return
+    log.critical('Uncaught exception', exc_info=(exc_type, exc, tb))
+
+
+def taskbar_ready():
+    """True once Explorer has created the taskbar.
+
+    Right after login a program that starts too early can add its tray icon before the taskbar
+    exists, and the icon is silently lost.
+    """
+    if sys.platform != 'win32':
+        return True
+    try:
+        find_window = ctypes.windll.user32.FindWindowW
+        find_window.restype = ctypes.c_void_p
+        return bool(find_window('Shell_TrayWnd', None))
+    except Exception:
+        return True
+
+
+def is_temp_location():
+    """True when the app runs from a temp folder, e.g. started from inside a downloaded .zip."""
+    me = sys.executable if getattr(sys, 'frozen', False) else __file__
+    me = os.path.normcase(os.path.abspath(me))
+    temp = os.path.normcase(os.path.abspath(tempfile.gettempdir())) + os.sep
+    return me.startswith(temp)
+
+
+def build_startup_command():
+    """Command line stored in the Run key: absolute, always quoted, with the --autostart flag.
+
+    The quotes matter: Windows splits an unquoted command at the first space, so a path such as
+    "Jane Doe" or "ClockApp (1)" in the folder name means the program never starts.
+    """
+    if getattr(sys, 'frozen', False):
+        return f'"{os.path.abspath(sys.executable)}" {AUTOSTART_ARG}'
+    interpreter = sys.executable
+    folder, name = os.path.split(interpreter)
+    if name.lower() == 'python.exe':
+        windowless = os.path.join(folder, 'pythonw.exe')
+        if os.path.exists(windowless):
+            interpreter = windowless
+    return f'"{interpreter}" "{os.path.abspath(__file__)}" {AUTOSTART_ARG}'
+
+
+def read_auto_start():
+    """The command currently stored in the Run key for this app, or None."""
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY_PATH, 0, winreg.KEY_READ) as key:
+            return winreg.QueryValueEx(key, AUTOSTART_VALUE_NAME)[0]
+    except OSError:
+        return None
+
+
+def write_auto_start(enable):
+    """Create/refresh (enable=True) or remove (enable=False) the Run-key entry.
+
+    Returns (ok, error_text).
+    """
+    try:
+        with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, RUN_KEY_PATH, 0, winreg.KEY_SET_VALUE) as key:
+            if enable:
+                command = build_startup_command()
+                winreg.SetValueEx(key, AUTOSTART_VALUE_NAME, 0, winreg.REG_SZ, command)
+                log.info('Auto-start enabled: %s', command)
+            else:
+                try:
+                    winreg.DeleteValue(key, AUTOSTART_VALUE_NAME)
+                    log.info('Auto-start disabled')
+                except FileNotFoundError:
+                    pass
+        return True, ''
+    except OSError as e:
+        log.error('Failed to update auto-start: %s', e)
+        return False, str(e)
+
+
+def refresh_auto_start(enabled):
+    """Re-point the Run-key entry at the exe that is running right now.
+
+    The entry stores an absolute path. If the exe is later moved, or replaced by a new build in
+    another folder, the entry keeps pointing at nothing: Task Manager still lists it as
+    "Enabled" but Windows silently starts nothing at login.
+    """
+    if not enabled:
+        return
+    try:
+        if is_temp_location():
+            log.warning('Running from a temp folder - auto-start entry left unchanged')
+            return
+        if read_auto_start() == build_startup_command():
+            log.info('Auto-start entry already correct')
+            return
+        ok, err = write_auto_start(True)
+        log.info('Auto-start entry refreshed: ok=%s %s', ok, err)
+    except Exception:
+        # Housekeeping must never stop the app from starting.
+        log.exception('Could not refresh the auto-start entry')
+
+
 class Config:
     """Configuration management class"""
 
@@ -568,12 +807,13 @@ class ClockWidget(QWidget):
         layout = QVBoxLayout()
         layout.setContentsMargins(6, 4, 6, 4)
         layout.setSpacing(0)
-        self.date_label = QLabel()
+        self.date_label = AutoFitLabel()
         self.date_label.setAlignment(Qt.AlignCenter)
-        self.time_label = QLabel()
+        self.time_label = AutoFitLabel()
         self.time_label.setAlignment(Qt.AlignCenter)
-        layout.addWidget(self.date_label)
-        layout.addWidget(self.time_label)
+        # 35 / 65 split of the height; each label fits its own text to its own box
+        layout.addWidget(self.date_label, 35)
+        layout.addWidget(self.time_label, 65)
         container.setLayout(layout)
         main_layout = QVBoxLayout()
         main_layout.setContentsMargins(0, 0, 0, 0)
@@ -621,64 +861,43 @@ class ClockWidget(QWidget):
             self.setAttribute(Qt.WA_TransparentForMouseEvents, True)
         else:
             self.setAttribute(Qt.WA_TransparentForMouseEvents, False)
+        current_size = self.size()
+        if self.isVisible():
+            self.hide()
+            self.show()
         if self.layout():
             self.layout().invalidate()
+        self.resize(current_size)
         self.update()
         self.adjust_font_size()
 
     def adjust_font_size(self):
-        """Scale date and time fonts proportionally to the current box size."""
+        """Refit both labels to their boxes (also picks up a new font family or 12/24h format)."""
         cfg = self.config.config['clock']
-        font_family = cfg['font_family']
-        grip_height = self.size_grip.height() if self.size_grip.isVisible() else 0
-        available_width = self.width() - 16
-        available_height = self.height() - grip_height - 12
-        if available_width <= 0 or available_height <= 0:
-            return
-
-        date_height = max(8, available_height * 0.34)
-        time_height = max(12, available_height * 0.66)
-
-        date_font = fit_font_to_box(
-            self.date_label.text() or 'December 01, 2026',
-            font_family,
-            available_width,
-            date_height,
-            min_size=8,
-            max_size=120,
-            weight=QFont.Normal,
-            word_wrap=False,
-        )
-        time_font = fit_font_to_box(
-            self.time_label.text() or '12:00 PM',
-            font_family,
-            available_width,
-            time_height,
-            min_size=10,
-            max_size=240,
-            weight=QFont.DemiBold,
-            word_wrap=False,
-        )
-
-        cfg['font_size'] = time_font.pointSize()
-        self.date_label.setFont(date_font)
-        self.time_label.setFont(time_font)
+        family = cfg['font_family']
+        time_format = cfg['time_format']
+        months = [datetime(2000, month, 1).strftime('%B') for month in range(1, 13)]
+        self.date_label.configure(family, QFont.Weight.Normal, [f'{name} 00, 0000' for name in months])
+        if time_format == '12':
+            suffixes = {datetime(2000, 1, 1, hour).strftime('%p') for hour in (0, 12)}
+            patterns = [f'00:00 {suffix}' for suffix in suffixes]
+        else:
+            patterns = ['00:00']
+        self.time_label.configure(family, QFont.Weight.DemiBold, patterns)
+        self._fitted_for = (family, time_format)
 
     def update_time(self):
         now = datetime.now()
         date_str = now.strftime('%B %d, %Y')
         cfg = self.config.config['clock']
+        if getattr(self, '_fitted_for', None) != (cfg['font_family'], cfg['time_format']):
+            self.adjust_font_size()
         if cfg['time_format'] == '12':
             time_str = now.strftime('%I:%M %p')
         else:
             time_str = now.strftime('%H:%M')
-        text_changed = (
-            self.date_label.text() != date_str or self.time_label.text() != time_str
-        )
         self.date_label.setText(date_str)
         self.time_label.setText(time_str)
-        if text_changed:
-            self.adjust_font_size()
 
     def restore_position(self):
         pos = self.config.config['clock']['position']
@@ -687,7 +906,6 @@ class ClockWidget(QWidget):
     def restore_size(self):
         size = self.config.config['clock'].get('size', [260, 125])
         self.resize(size[0], size[1])
-        self.adjust_font_size()
 
     def mousePressEvent(self, event):
         if event.button() == Qt.LeftButton:
@@ -715,7 +933,6 @@ class ClockWidget(QWidget):
         size = self.size()
         self.config.config['clock']['size'] = [size.width(), size.height()]
         self.config.save_config()
-        self.adjust_font_size()
 
 
 class TimerWidget(QWidget):
@@ -738,7 +955,6 @@ class TimerWidget(QWidget):
         self.opacity_value = preset.get('opacity', 0.9)
 
         timer_style = self.config.config['timer_style']
-        self.font_family = preset.get('font_family', timer_style.get('font_family', 'Segoe UI Variable'))
         self.sound_enabled = preset.get('sound_enabled', timer_style.get('sound_enabled', True))
         self.show_completion_message = preset.get(
             'show_completion_message', timer_style.get('show_completion_message', True)
@@ -761,8 +977,14 @@ class TimerWidget(QWidget):
         container_layout = QVBoxLayout()
         container_layout.setContentsMargins(14, 12, 14, 12)
         container_layout.setSpacing(8)
-        self.time_label = QLabel(self.format_time(self.remaining_seconds))
+        self.time_label = AutoFitLabel(
+            self.format_time(self.remaining_seconds), 'Segoe UI Variable', QFont.Weight.Bold
+        )
         self.time_label.setAlignment(Qt.AlignCenter)
+        self.time_label.setMinimumHeight(24)
+        # fit to the widest text this timer will show (HH:MM:SS above an hour) so the size never jumps
+        longest = self.format_time(max(self.preset['duration'], self.remaining_seconds))
+        self.time_label.configure('Segoe UI Variable', QFont.Weight.Bold, [re.sub(r'\d', '0', longest)])
         button_layout = QHBoxLayout()
         button_layout.setSpacing(6)
         self.start_btn = QPushButton('Start')
@@ -809,9 +1031,8 @@ class TimerWidget(QWidget):
             self.move(200, 200)
         if 'size' in self.preset:
             self.resize(self.preset['size'][0], self.preset['size'][1])
-        else:
-            self.resize(320, 165)
-        self.adjust_font_size()
+            return
+        self.resize(320, 165)
 
     def apply_style(self):
         opacity = int(self.opacity_value * 255)
@@ -879,33 +1100,6 @@ class TimerWidget(QWidget):
                 border-radius: 8px;
             }}
         """)
-        self.adjust_font_size()
-
-    def adjust_font_size(self):
-        """Scale countdown font proportionally to remaining space above controls."""
-        grip_height = self.size_grip.height() if self.size_grip.isVisible() else 0
-        controls_height = (
-            self.start_btn.sizeHint().height()
-            + self.opacity_slider.sizeHint().height()
-            + 44
-        )
-        available_width = self.width() - 36
-        available_height = self.height() - grip_height - controls_height
-        if available_width <= 0 or available_height <= 0:
-            return
-
-        sample_text = '88:88:88' if self.preset.get('duration', 0) >= 3600 else '88:88'
-        font = fit_font_to_box(
-            sample_text,
-            self.font_family,
-            available_width,
-            available_height,
-            min_size=14,
-            max_size=220,
-            weight=QFont.Bold,
-            word_wrap=False,
-        )
-        self.time_label.setFont(font)
 
     def format_time(self, seconds):
         hours = seconds // 3600
@@ -1041,7 +1235,6 @@ class TimerWidget(QWidget):
         super().resizeEvent(event)
         size = self.size()
         self.preset['size'] = [size.width(), size.height()]
-        QTimer.singleShot(0, self.adjust_font_size)
 
 
 class AlarmWidget(QWidget):
@@ -1077,7 +1270,8 @@ class AlarmWidget(QWidget):
         self.container.setObjectName('alarm_container')
         container_layout = QVBoxLayout()
         container_layout.setContentsMargins(10, 8, 10, 8)
-        self.message_label = QLabel(self.preset['message'])
+        weight = QFont.Weight.Bold if self.font_bold else QFont.Weight.Normal
+        self.message_label = AutoFitLabel(self.preset['message'], self.font_family, weight)
         self.message_label.setAlignment(Qt.AlignCenter)
         self.message_label.setWordWrap(True)
         self.message_label.setObjectName('message_label')
@@ -1122,28 +1316,10 @@ class AlarmWidget(QWidget):
                 padding: 0px;
             }}
         """)
-        self.adjust_font_size()
 
     def adjust_font_size(self):
-        """Scale alarm message font proportionally to the current box size."""
-        grip_height = self.size_grip.height() if self.size_grip.isVisible() else 0
-        available_width = self.width() - 28
-        available_height = self.height() - grip_height - 20
-        if available_width <= 0 or available_height <= 0:
-            return
-
-        weight = QFont.Bold if self.font_bold else QFont.Normal
-        font = fit_font_to_box(
-            self.preset.get('message', ''),
-            self.font_family,
-            available_width,
-            available_height,
-            min_size=12,
-            max_size=220,
-            weight=weight,
-            word_wrap=True,
-        )
-        self.message_label.setFont(font)
+        """Refit the message to its box (the label also does this itself whenever it is resized)."""
+        self.message_label.refit()
 
     def play_alarm(self):
         if not self.sound_enabled:
@@ -1211,7 +1387,6 @@ class AlarmWidget(QWidget):
         super().resizeEvent(event)
         size = self.size()
         self.preset['size'] = [size.width(), size.height()]
-        QTimer.singleShot(0, self.adjust_font_size)
 
 
 class PresetSelectorDialog(QDialog):
@@ -2059,47 +2234,20 @@ class SettingsDialog(QDialog):
         self.close()
 
     def set_auto_start(self, enable):
-        """Set or remove auto-start registry key"""
-        app_name = 'ClockOverlayApp'
-        app_path = os.path.abspath(sys.argv[0])
-
-        if app_path.endswith('.py'):
-            python_exe = sys.executable
-
-            if python_exe.endswith('python.exe'):
-                pythonw_exe = python_exe.replace('python.exe', 'pythonw.exe')
-            else:
-                pythonw_exe = python_exe
-
-            if ' ' in pythonw_exe:
-                pythonw_exe = f'"{pythonw_exe}"'
-            if ' ' in app_path:
-                app_path = f'"{app_path}"'
-
-            app_path = f'{pythonw_exe} {app_path}'
-
-        key_path = 'Software\\Microsoft\\Windows\\CurrentVersion\\Run'
-
-        try:
-            key = winreg.OpenKey(winreg.HKEY_CURRENT_USER, key_path, 0, winreg.KEY_SET_VALUE)
-
-            if enable:
-                winreg.SetValueEx(key, app_name, 0, winreg.REG_SZ, app_path)
-                print(f'Auto-start enabled: {app_path}')
-            else:
-                try:
-                    winreg.DeleteValue(key, app_name)
-                    print('Auto-start disabled')
-                except Exception:
-                    pass
-
-            winreg.CloseKey(key)
-        except Exception as e:
-            print(f'Failed to set auto-start: {e}')
+        """Set or remove the auto-start registry entry"""
+        ok, err = write_auto_start(enable)
+        if not ok:
             QMessageBox.warning(
                 None,
                 'Auto-start Error',
-                f'시작 프로그램 설정 실패:\n{e}\n\n관리자 권한이 필요할 수 있습니다.',
+                f'시작 프로그램 설정 실패:\n{err}\n\n관리자 권한이 필요할 수 있습니다.',
+            )
+        elif enable and is_temp_location():
+            QMessageBox.warning(
+                None,
+                'Auto-start Warning',
+                '임시 폴더(zip 파일 안 등)에서 실행 중이라 다음 로그인 때 시작되지 않을 수 있습니다.\n'
+                '프로그램을 고정된 폴더로 옮겨 다시 실행한 뒤, 설정을 다시 저장하세요.',
             )
 
 
@@ -2115,9 +2263,11 @@ class ClockOverlayApp(QApplication):
 
         if not self.shared_memory.create(1):
             print('Clock Overlay App is already running!')
+            log.info('Another instance is already running - exiting (argv=%s)', argv)
             sys.exit(0)
 
         super().__init__(argv)
+        self.autostarted = AUTOSTART_ARG in argv
         self.setQuitOnLastWindowClosed(False)
         self.setStyle('Fusion')
         self.setStyleSheet(WIN11_LIGHT_QSS)
@@ -2127,6 +2277,7 @@ class ClockOverlayApp(QApplication):
         self.setWindowIcon(self.app_icon)
 
         self.config = Config()
+        refresh_auto_start(self.config.config['clock'].get('auto_start', False))
         self.clock_widget = None
         self.timer_widgets = []
         self.alarm_widgets = []
@@ -2138,6 +2289,7 @@ class ClockOverlayApp(QApplication):
 
         self.init_tray_icon()
         self.show_clock()
+        self.log_startup_state()
 
         self.alarm_timer = QTimer()
         self.alarm_timer.timeout.connect(self.check_alarms)
@@ -2196,7 +2348,58 @@ class ClockOverlayApp(QApplication):
         self.tray_menu.addAction(quit_action)
         self.tray_icon.setContextMenu(self.tray_menu)
         self.tray_icon.activated.connect(self.tray_icon_activated)
+        self.show_tray_icon()
+
+    def show_tray_icon(self):
+        """Show the tray icon; right after login, re-register it a few times.
+
+        An auto-started program can launch while Explorer is still building the taskbar, and a
+        tray icon added that early is silently lost: the app runs but has no icon.
+        """
         self.tray_icon.show()
+        log.info(
+            'Tray icon shown (system tray available: %s, taskbar ready: %s, autostarted: %s)',
+            QSystemTrayIcon.isSystemTrayAvailable(),
+            taskbar_ready(),
+            self.autostarted,
+        )
+        if self.autostarted or not taskbar_ready():
+            for delay_ms in (3000, 10000, 30000, 60000):
+                QTimer.singleShot(delay_ms, self.reregister_tray_icon)
+
+    def reregister_tray_icon(self):
+        if self.tray_menu.isVisible():
+            return
+        if not taskbar_ready():
+            log.info('Tray icon not re-registered: taskbar not ready yet')
+            return
+        self.tray_icon.hide()
+        self.tray_icon.show()
+        log.info('Tray icon re-registered')
+
+    def log_startup_state(self):
+        """Record how this process was started (the log is the only trace of an auto-start)."""
+        try:
+            try:
+                cwd = os.getcwd()
+            except OSError:
+                cwd = '?'
+            log.info(
+                'frozen=%s exe=%s argv=%s cwd=%s pid=%s',
+                getattr(sys, 'frozen', False),
+                sys.executable,
+                sys.argv,
+                cwd,
+                os.getpid(),
+            )
+            log.info(
+                'config=%s auto_start=%s',
+                self.config.config_file,
+                self.config.config['clock'].get('auto_start', False),
+            )
+            log.info('Run key %s = %r', AUTOSTART_VALUE_NAME, read_auto_start())
+        except Exception:
+            log.exception('Could not log startup state')
 
     def get_icon_path(self):
         """아이콘 파일 경로 가져오기"""
@@ -2207,6 +2410,7 @@ class ClockOverlayApp(QApplication):
         icon_path = os.path.join(base_path, 'clock.ico')
         if not os.path.exists(icon_path):
             print(f'Icon not found at: {icon_path}')
+            log.warning('Icon not found at: %s', icon_path)
             print(f'Base path: {base_path}')
             if getattr(sys, 'frozen', False):
                 print(f'Files in _MEIPASS: {os.listdir(base_path)}')
@@ -2359,13 +2563,18 @@ class ClockOverlayApp(QApplication):
 
 
 def main():
+    setup_logging()
+    sys.excepthook = _log_uncaught
     try:
         app = ClockOverlayApp(sys.argv)
-        sys.exit(app.exec())
+        code = app.exec()
+        log.info('Event loop ended (exit code %s)', code)
+        sys.exit(code)
     except KeyboardInterrupt:
         print('\nProgram interrupted by user (Ctrl+C)')
         sys.exit(0)
     except Exception as e:
+        log.exception('Unexpected error')
         print(f'Unexpected error: {e}')
         import traceback
 
