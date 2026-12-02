@@ -95,6 +95,10 @@ QDialog {
 QLabel {
     color: #1A1A1A;
     background: transparent;
+}
+/* font size only inside dialogs: unscoped, this rule pinned every overlay label to 15px,
+   because a stylesheet font-size beats setFont() */
+QDialog QLabel {
     font-size: 15px;
 }
 /* Modern Segmented/Underline Tabs */
@@ -366,6 +370,7 @@ class AutoFitLabel(QLabel):
         self._samples = None
         self._fit_key = None
         self._applied = None
+        self._warned = False
         self.setTextFormat(Qt.PlainText)
         self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Ignored)
 
@@ -403,6 +408,11 @@ class AutoFitLabel(QLabel):
         if spec != self._applied:
             self._applied = spec
             self.setFont(_scratch_font(self._family, self._weight, px))
+            if self.font().pixelSize() != px and not self._warned:
+                # a stylesheet font-size beats setFont(); say so instead of failing silently
+                self._warned = True
+                log.warning('A stylesheet overrides the font of %r: wanted %spx, got %spx',
+                            self.text()[:20], px, self.font().pixelSize())
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
@@ -458,7 +468,8 @@ class TimerCompletionWidget(QWidget):
         message = QLabel(f'✅ {self.timer_name} 완료!')
         message.setAlignment(Qt.AlignCenter)
         message.setFont(QFont('Segoe UI Variable', 22, QFont.Bold))
-        message.setStyleSheet('color: #1A1A1A; background: transparent; border: none;')
+        # 15px is what this label has always been shown at (the old global QLabel rule forced it)
+        message.setStyleSheet('color: #1A1A1A; background: transparent; border: none; font-size: 15px;')
         close_btn = QPushButton('닫기 (타이머도 닫힘)')
         close_btn.clicked.connect(self.close_both)
         close_btn.setStyleSheet(
@@ -567,6 +578,7 @@ LOG_FILENAME = 'clock_overlay.log'
 RUN_KEY_PATH = r'Software\Microsoft\Windows\CurrentVersion\Run'
 AUTOSTART_VALUE_NAME = 'ClockOverlayApp'
 AUTOSTART_ARG = '--autostart'
+APP_BUILD = '2026-12-02 autostart-fix + font-fit v3'  # written to clock_overlay.log at startup
 
 log = logging.getLogger('clock_overlay')
 log.addHandler(logging.NullHandler())
@@ -2379,6 +2391,7 @@ class ClockOverlayApp(QApplication):
 
     def log_startup_state(self):
         """Record how this process was started (the log is the only trace of an auto-start)."""
+        log.info('build: %s', APP_BUILD)
         try:
             try:
                 cwd = os.getcwd()
